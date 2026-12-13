@@ -1,19 +1,20 @@
 name: Build macOS
 
-# Builds the universal (arm64 + x86_64) macOS libraries of the extensions on
-# GitHub's macOS runners, so they can be built and released without owning a
-# Mac. The resulting dylibs are uploaded as workflow artifacts.
+# Builds the universal (arm64 + x86_64) macOS libraries on GitHub's macOS
+# runners, so they can be produced without owning a Mac. The dylibs are
+# uploaded as workflow artifacts.
+#
+# Fork-only changes against upstream:
+#   1. Pin an Intel runner: arm64 runners are frequently unavailable here.
+#   2. Ad-hoc sign the artifact. An unsigned slice is refused by the loader on
+#      Intel and breaks nested signature validation when the app is signed.
+#   3. Only MiniAudio is built; add the CustomMesh entry back to the matrix when
+#      that library is needed too.
 
 on:
   push:
     paths:
       - "MiniAudioMic/**"
-      - "CustomMeshDeform/**"
-      - ".github/workflows/build-macos.yml"
-  pull_request:
-    paths:
-      - "MiniAudioMic/**"
-      - "CustomMeshDeform/**"
       - ".github/workflows/build-macos.yml"
   workflow_dispatch:
 
@@ -24,7 +25,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.extension.name }} ${{ matrix.build }}
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -33,9 +34,6 @@ jobs:
           - name: MiniAudio
             dir: MiniAudioMic
             symbol: mini_audio_library_init
-          - name: CustomMesh
-            dir: CustomMeshDeform
-            symbol: custom_mesh_library_init
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -64,8 +62,19 @@ jobs:
         run: |
           lib="${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib"
           lipo "$lib" -verify_arch arm64 x86_64
+          lipo -info "$lib"
           nm -gU "$lib" | grep ${{ matrix.extension.symbol }}
           otool -L "$lib"
+          shasum -a 256 "$lib"
+          md5 "$lib"
+
+      - name: Ad-hoc sign both slices
+        working-directory: ${{ matrix.extension.dir }}/bin/macos
+        run: |
+          lib="${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib"
+          codesign --force --sign - "$lib"
+          codesign --verify --strict --verbose=2 "$lib"
+          codesign -dv --verbose=4 "$lib" 2>&1 | head -20
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
