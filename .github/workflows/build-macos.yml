@@ -24,11 +24,13 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.extension.name }} ${{ matrix.build }}
-    runs-on: macos-15-intel
+    name: ${{ matrix.extension.name }} ${{ matrix.build }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
+        # All free hosted macOS pools at once: any one with capacity is enough.
+        runner: [macos-15-intel, macos-26-intel, macos-15, macos-26]
         build: [debug, release]
         extension:
           - name: MiniAudio
@@ -79,6 +81,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.extension.name }}-macos-${{ matrix.build }}
+          name: ${{ matrix.extension.name }}-macos-${{ matrix.build }}-${{ matrix.runner }}
           path: ${{ matrix.extension.dir }}/bin/macos/${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib
           if-no-files-found: error
