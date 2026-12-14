@@ -1,0 +1,84 @@
+name: Build macOS
+
+# Builds the universal (arm64 + x86_64) macOS libraries on GitHub's macOS
+# runners, so they can be produced without owning a Mac. The dylibs are
+# uploaded as workflow artifacts.
+#
+# Fork-only changes against upstream:
+#   1. Pin an Intel runner: arm64 runners are frequently unavailable here.
+#   2. Ad-hoc sign the artifact. An unsigned slice is refused by the loader on
+#      Intel and breaks nested signature validation when the app is signed.
+#   3. Only MiniAudio is built; add the CustomMesh entry back to the matrix when
+#      that library is needed too.
+
+on:
+  push:
+    paths:
+      - "MiniAudioMic/**"
+      - ".github/workflows/build-macos.yml"
+  workflow_dispatch:
+
+env:
+  # Godot C++ bindings the extensions are built against.
+  GODOT_CPP_REF: godot-4.5-stable
+
+jobs:
+  build:
+    name: ${{ matrix.extension.name }} ${{ matrix.build }}
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [debug, release]
+        extension:
+          - name: MiniAudio
+            dir: MiniAudioMic
+            symbol: mini_audio_library_init
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout godot-cpp
+        uses: actions/checkout@v4
+        with:
+          repository: godotengine/godot-cpp
+          ref: ${{ env.GODOT_CPP_REF }}
+          path: godot-cpp
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install SCons
+        run: python -m pip install scons
+
+      - name: Build
+        working-directory: ${{ matrix.extension.dir }}
+        run: scons platform=macos build=${{ matrix.build }} -j"$(sysctl -n hw.ncpu)"
+
+      - name: Verify library
+        working-directory: ${{ matrix.extension.dir }}/bin/macos
+        run: |
+          lib="${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib"
+          lipo "$lib" -verify_arch arm64 x86_64
+          lipo -info "$lib"
+          nm -gU "$lib" | grep ${{ matrix.extension.symbol }}
+          otool -L "$lib"
+          shasum -a 256 "$lib"
+          md5 "$lib"
+
+      - name: Ad-hoc sign both slices
+        working-directory: ${{ matrix.extension.dir }}/bin/macos
+        run: |
+          lib="${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib"
+          codesign --force --sign - "$lib"
+          codesign --verify --strict --verbose=2 "$lib"
+          codesign -dv --verbose=4 "$lib" 2>&1 | head -20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.extension.name }}-macos-${{ matrix.build }}
+          path: ${{ matrix.extension.dir }}/bin/macos/${{ matrix.extension.name }}.macos.template_${{ matrix.build }}.universal.dylib
+          if-no-files-found: error
