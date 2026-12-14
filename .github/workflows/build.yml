@@ -60,47 +60,4 @@ jobs:
           path: MiniAudioMic/bin/linux/*.so
           if-no-files-found: error
 
-  macos:
-    name: macOS universal
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # Homebrew's python3 is PEP 668 externally-managed, so the flag is
-      # required on macOS runners (ubuntu's pip is old and rejects it).
-      - name: Install SCons
-        run: python3 -m pip install --break-system-packages --upgrade scons
-
-      - name: Fetch godot-cpp
-        run: git clone --depth 1 --branch "$GODOT_CPP_REF" "$GODOT_CPP_REPO" godot-cpp
-
-      - name: Build godot-cpp
-        working-directory: godot-cpp
-        run: |
-          scons platform=macos target=template_debug arch=universal -j"$(sysctl -n hw.logicalcpu)"
-          scons platform=macos target=template_release arch=universal -j"$(sysctl -n hw.logicalcpu)"
-
-      - name: Build MiniAudio
-        working-directory: MiniAudioMic
-        run: |
-          scons platform=macos build=debug arch=universal -j"$(sysctl -n hw.logicalcpu)"
-          scons platform=macos build=release arch=universal -j"$(sysctl -n hw.logicalcpu)"
-
-      # Godot's built-in CodeSign aborts with "Unsigned nested executable file"
-      # when the bundle holds unsigned binaries, so sign each dylib before it
-      # can be embedded. Ad-hoc needs no certificate and no Apple account.
-      - name: Ad-hoc sign macOS binaries
-        run: codesign --force --sign - MiniAudioMic/bin/macos/*.dylib
-
-      - name: Show results
-        run: |
-          ls -l MiniAudioMic/bin/macos/
-          lipo -info MiniAudioMic/bin/macos/*.dylib
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: MiniAudio-macos-universal
-          path: MiniAudioMic/bin/macos/*.dylib
-          if-no-files-found: error
+  # macOS is built by build-macos.yml on the macos-15-intel runner:/n  # arm64 runners are frequently unavailable here and queue until cancelled.
