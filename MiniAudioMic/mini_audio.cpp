@@ -67,9 +67,11 @@ inline void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
     const long long prev = self->total_frames_received.fetch_add((long long)frameCount, std::memory_order_relaxed);
     if (prev == 0) {
         // The gap between ma_device_start() and the first period is startup
-        // latency, not drift. Baseline the lag here or a slow USB device reads
-        // as permanently behind and gets rebuilt for nothing.
-        self->stream_start_ms.store(now_ms(), std::memory_order_relaxed);
+        // latency, not drift. Baseline at the start of that period (not at its
+        // arrival) so a healthy stream reads zero instead of one period ahead.
+        const double period_ms = pDevice->sampleRate
+            ? 1000.0 * double(frameCount) / double(pDevice->sampleRate) : 0.0;
+        self->stream_start_ms.store(now_ms() - period_ms, std::memory_order_relaxed);
     }
 
     (void)pOutput;
