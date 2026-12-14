@@ -64,7 +64,7 @@ inline void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
     float peak = *std::max_element(self->channel_peaks.begin(), self->channel_peaks.end());
 
     self->latest_sample_value.store(peak, std::memory_order_relaxed);
-    const long long prev = self->total_frames_received.fetch_add((long long)frameCount, std::memory_order_relaxed);
+    const int64_t prev = self->total_frames_received.fetch_add((int64_t)frameCount, std::memory_order_relaxed);
     if (prev == 0) {
         // The gap between ma_device_start() and the first period is startup
         // latency, not drift. Baseline at the start of that period (not at its
@@ -158,7 +158,7 @@ double MiniAudio::get_stream_lag_ms() {
     return elapsed - captured;
 }
 
-long long MiniAudio::get_received_frames() {
+int64_t MiniAudio::get_received_frames() {
     return total_frames_received.load(std::memory_order_relaxed);
 }
 

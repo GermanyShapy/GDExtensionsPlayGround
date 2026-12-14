@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <vector>
 #include <atomic>
+#include <cstdint>
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -59,9 +60,11 @@ public:
     // growing because miniaudio never catches up on overrun. The baseline is
     // the first delivered period, so startup latency is not counted as drift.
     double get_stream_lag_ms();
-    long long get_received_frames();
+    // int64_t, not long long: Godot binds int64_t, and on LP64 Linux/macOS
+    // long long is a distinct type from int64_t (long), which fails to bind.
+    int64_t get_received_frames();
 
-    std::atomic<long long> total_frames_received{0};
+    std::atomic<int64_t> total_frames_received{0};
     std::atomic<float> latest_sample_value{0.0f};
     std::atomic<bool> stream_running{false};
     // 0 means "no baseline yet": written by the audio thread on its first
