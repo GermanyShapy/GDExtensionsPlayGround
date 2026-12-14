@@ -16,6 +16,7 @@
 #include <mutex>
 #include <algorithm>
 #include <vector>
+#include <atomic>
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ public:
 	MiniAudio();
 	~MiniAudio();
 
-    void start_audio();
+    bool start_audio();
     void stop_audio();
     float get_sample();
     Vector2 get_magnitude(float from_hz, float to_hz, int mode);
@@ -53,10 +54,26 @@ public:
     void clear_buffer();
 
 
+    // Diagnostics: how far the capture stream sits behind the wall clock.
+    // A healthy stream stays near zero; a stream that lost periods keeps
+    // growing because miniaudio never catches up on overrun. The baseline is
+    // the first delivered period, so startup latency is not counted as drift.
+    double get_stream_lag_ms();
+    long long get_received_frames();
+
+    std::atomic<long long> total_frames_received{0};
+    std::atomic<float> latest_sample_value{0.0f};
+    std::atomic<bool> stream_running{false};
+    // 0 means "no baseline yet": written by the audio thread on its first
+    // period and read by the main thread, hence atomic.
+    std::atomic<double> stream_start_ms{0.0};
 
     void init_microphone();
 private:
     bool has_device = false;
+    // Guard ma_device_stop/uninit so a failed start cannot double-free the
+    // device (the retry path in the GDScript watchdog relies on this).
+    bool device_ready = false;
     ma_context context;
     ma_result result;
     ma_device_config deviceConfig;

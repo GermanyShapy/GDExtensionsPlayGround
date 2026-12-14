@@ -3,8 +3,14 @@
 
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <cstring>
+#include <chrono>
 
 using namespace godot;
+
+static double now_ms() {
+	using namespace std::chrono;
+	return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
 
 // Convert a NUL-terminated byte string to a Godot String, decoding it as UTF-8.
 // NOTE: godot-cpp's String(const char *) constructor decodes the input as
@@ -21,8 +27,6 @@ static String string_from_utf8(const char *p_bytes) {
 	return bytes.get_string_from_utf8();
 }
 
-
-static float latest_sample = 0.0f; 
 
 inline void data_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
     MiniAudio* self = (MiniAudio*)pDevice->pUserData;
@@ -57,7 +61,16 @@ inline void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
         if (v > self->channel_peaks[ch]) self->channel_peaks[ch] = v;
     }
 
-    latest_sample = *std::max_element(self->channel_peaks.begin(), self->channel_peaks.end());
+    float peak = *std::max_element(self->channel_peaks.begin(), self->channel_peaks.end());
+
+    self->latest_sample_value.store(peak, std::memory_order_relaxed);
+    const long long prev = self->total_frames_received.fetch_add((long long)frameCount, std::memory_order_relaxed);
+    if (prev == 0) {
+        // The gap between ma_device_start() and the first period is startup
+        // latency, not drift. Baseline the lag here or a slow USB device reads
+        // as permanently behind and gets rebuilt for nothing.
+        self->stream_start_ms.store(now_ms(), std::memory_order_relaxed);
+    }
 
     (void)pOutput;
 }
@@ -79,6 +92,9 @@ void MiniAudio::_bind_methods(){
 
     ClassDB::bind_method(D_METHOD("get_magnitude", "a", "b", "mode"), &MiniAudio::get_magnitude);
 
+    ClassDB::bind_method(D_METHOD("get_stream_lag_ms"), &MiniAudio::get_stream_lag_ms);
+    ClassDB::bind_method(D_METHOD("get_received_frames"), &MiniAudio::get_received_frames);
+
 }
 
 int MiniAudio::get_sample_rate(){
@@ -96,24 +112,60 @@ MiniAudio::MiniAudio(){
 }
 
 MiniAudio::~MiniAudio(){
-    ma_device_uninit(&device);
-}
-
-void MiniAudio::start_audio(){
-    result = ma_device_start(&device);
-    if (result != MA_SUCCESS) {
+    if (device_ready) {
         ma_device_uninit(&device);
-        printf("Failed to start device.\n");
-		return;
+        device_ready = false;
     }
 }
 
+bool MiniAudio::start_audio(){
+    if (!device_ready) {
+        return false;
+    }
+    // Clear the counters before the stream can deliver anything: the first
+    // period is what sets the real lag baseline.
+    stream_running.store(false, std::memory_order_relaxed);
+    total_frames_received.store(0, std::memory_order_relaxed);
+    stream_start_ms.store(0.0, std::memory_order_relaxed);
+    result = ma_device_start(&device);
+    if (result != MA_SUCCESS) {
+        printf("Failed to start device.\n");
+        return false;
+    }
+    // Fallback baseline for a device that never delivers a period: without one
+    // a hung stream would read a healthy zero lag forever.
+    if (stream_start_ms.load(std::memory_order_relaxed) == 0.0) {
+        stream_start_ms.store(now_ms(), std::memory_order_relaxed);
+    }
+    stream_running.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+// Wall clock minus the audio time actually received: the amount by which the
+// capture stream is behind real time. Reset whenever the stream is restarted.
+double MiniAudio::get_stream_lag_ms() {
+    if (!stream_running.load(std::memory_order_relaxed) || device.sampleRate == 0) {
+        return 0.0;
+    }
+    const double start = stream_start_ms.load(std::memory_order_relaxed);
+    if (start == 0.0) {
+        return 0.0;
+    }
+    const double elapsed = now_ms() - start;
+    const double captured = double(total_frames_received.load(std::memory_order_relaxed)) * 1000.0 / double(device.sampleRate);
+    return elapsed - captured;
+}
+
+long long MiniAudio::get_received_frames() {
+    return total_frames_received.load(std::memory_order_relaxed);
+}
+
 float MiniAudio::get_sample() {
-    return latest_sample;
+    return latest_sample_value.load(std::memory_order_relaxed);
 }
 
 int MiniAudio::get_sample_int() {
-    return int(latest_sample * 100);
+    return int(get_sample() * 100);
 }
 
 Vector2 MiniAudio::get_magnitude(float from_hz, float to_hz, int mode) {
@@ -177,7 +229,10 @@ Vector2 MiniAudio::get_magnitude(float from_hz, float to_hz, int mode) {
 }
 
 void MiniAudio::stop_audio(){
-	ma_device_stop(&device);
+    stream_running.store(false, std::memory_order_relaxed);
+    if (device_ready) {
+        ma_device_stop(&device);
+    }
 }
 
 void MiniAudio::init_microphone(){
@@ -195,8 +250,9 @@ void MiniAudio::init_microphone(){
     }
 
     result = ma_device_init(NULL, &deviceConfig, &device);
+    device_ready = (result == MA_SUCCESS);
 
-    if (result != MA_SUCCESS){
+    if (!device_ready){
         godot::print_line("Failed");
     }
 }
@@ -212,9 +268,15 @@ void MiniAudio::set_microphone(int index){
     selected_device_id = captureInfos[index].id;
     selected_id = index;
 
+    stream_running.store(false, std::memory_order_relaxed);
+    total_frames_received.store(0, std::memory_order_relaxed);
+
     ma_context_uninit(&context);
 
-    ma_device_uninit(&device);
+    if (device_ready) {
+        ma_device_uninit(&device);
+        device_ready = false;
+    }
 
     init_microphone();
 }
