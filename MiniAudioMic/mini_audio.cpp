@@ -86,6 +86,7 @@ void MiniAudio::_bind_methods(){
 	ClassDB::bind_method(D_METHOD("set_microphone", "index"), &MiniAudio::set_microphone);
 	ClassDB::bind_method(D_METHOD("get_microphone"), &MiniAudio::get_microphone);
 	ClassDB::bind_method(D_METHOD("init_microphone"), &MiniAudio::init_microphone);
+    ClassDB::bind_method(D_METHOD("device_is_ready"), &MiniAudio::device_is_ready);
 
 	ClassDB::bind_method(D_METHOD("get_sample_rate"), &MiniAudio::get_sample_rate);
 	ClassDB::bind_method(D_METHOD("get_channels"), &MiniAudio::get_channels);
@@ -99,18 +100,27 @@ void MiniAudio::_bind_methods(){
 
 }
 
-int MiniAudio::get_sample_rate(){
+bool MiniAudio::device_is_ready(){
+    return device_ready;
+}
 
+int MiniAudio::get_sample_rate(){
+    if (!device_ready) return 0;
     return device.sampleRate;
 }
 
 int MiniAudio::get_channels(){
-
+    if (!device_ready) return 0;
     return device.capture.channels;
 }
 
 MiniAudio::MiniAudio(){
-	init_microphone();
+    // Opening the capture device is the caller's job (init_microphone on a
+    // worker thread): ma_device_init can block on a broken audio endpoint and
+    // must never run on the main thread.
+    memset(&device, 0, sizeof(device));
+    memset(&context, 0, sizeof(context));
+    device_ready = false;
 }
 
 MiniAudio::~MiniAudio(){
@@ -146,6 +156,9 @@ bool MiniAudio::start_audio(){
 // Wall clock minus the audio time actually received: the amount by which the
 // capture stream is behind real time. Reset whenever the stream is restarted.
 double MiniAudio::get_stream_lag_ms() {
+    if (!device_ready) {
+        return 0.0;
+    }
     if (!stream_running.load(std::memory_order_relaxed) || device.sampleRate == 0) {
         return 0.0;
     }
@@ -171,11 +184,15 @@ int MiniAudio::get_sample_int() {
 }
 
 Vector2 MiniAudio::get_magnitude(float from_hz, float to_hz, int mode) {
+    if (!device_ready) return Vector2(0, 0);
     int channels = device.capture.channels;
-    if (fft_buffer.size() < fft_size * channels) return Vector2(0, 0);
+    if (channels <= 0 || channels > 8) return Vector2(0, 0);
+    if ((int)fft_buffer.size() < fft_size * channels) return Vector2(0, 0);
+    if ((int)channel_peaks.size() < channels) return Vector2(0, 0);
 
     int N = fft_size;
     int sample_rate = device.sampleRate;
+    if (sample_rate <= 0) return Vector2(0, 0);
 
     std::vector<float> channel_sums(channels, 0.0f);
     std::vector<int> channel_counts(channels, 0);
@@ -238,6 +255,7 @@ void MiniAudio::stop_audio(){
 }
 
 void MiniAudio::init_microphone(){
+    if (device_ready) return;
 
     deviceConfig = ma_device_config_init(ma_device_type_capture);
 
@@ -256,16 +274,35 @@ void MiniAudio::init_microphone(){
 
     if (!device_ready){
         godot::print_line("Failed");
+    } else {
+        // Size the shared buffers before the stream can call the data callback:
+        // the callback used to resize them while the main thread read them.
+        int channels = device.capture.channels;
+        if (channels > 0) {
+            fft_buffer.assign((size_t)fft_size * (size_t)channels, 0.0f);
+            channel_peaks.assign((size_t)channels, 0.0f);
+            latest_sample_value.store(0.0f, std::memory_order_relaxed);
+            total_frames_received.store(0, std::memory_order_relaxed);
+            stream_start_ms.store(0.0, std::memory_order_relaxed);
+        }
     }
 }
 
 void MiniAudio::set_microphone(int index){
-    ma_context_init(NULL, 0, NULL, &context);
+    if (ma_context_init(NULL, 0, NULL, &context) != MA_SUCCESS) {
+        return;
+    }
 
-    ma_device_info* captureInfos;
-    ma_uint32 captureCount;
+    ma_device_info* captureInfos = nullptr;
+    ma_uint32 captureCount = 0;
 
-    ma_context_get_devices(&context, NULL, NULL, &captureInfos, &captureCount);
+    ma_result ctx_result = ma_context_get_devices(&context, NULL, NULL, &captureInfos, &captureCount);
+    // The index came from an earlier enumeration: the device list can shrink in
+    // between, and indexing past it is an out-of-bounds read.
+    if (ctx_result != MA_SUCCESS || captureInfos == nullptr || index < 0 || (ma_uint32)index >= captureCount) {
+        ma_context_uninit(&context);
+        return;
+    }
 
     selected_device_id = captureInfos[index].id;
     selected_id = index;
@@ -288,6 +325,9 @@ void MiniAudio::clear_buffer(){
 }
 
 String MiniAudio::get_device_name(){
+    if (!device_ready) {
+        return "";
+    }
     char dev_name[256];
     size_t name_len = 0;
 

@@ -72,6 +72,7 @@ public:
     std::atomic<double> stream_start_ms{0.0};
 
     void init_microphone();
+    bool device_is_ready();
 private:
     bool has_device = false;
     // Guard ma_device_stop/uninit so a failed start cannot double-free the
